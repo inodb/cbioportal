@@ -8,7 +8,10 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -24,6 +27,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
+import java.util.zip.GZIPInputStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.util.AntPathMatcher;
@@ -126,6 +130,15 @@ public class RequestLoggingFilter extends OncePerRequestFilter {
         bodyBytes.length >= properties.getMaxBodyBytes()
             && (contentLength < 0 || contentLength > bodyBytes.length);
 
+    // The cache holds the bytes as they arrived. A body the client compressed (Content-Encoding:
+    // gzip, as the frontend sends large POST bodies) is stored inflated, so the log holds the JSON
+    // the controller read rather than compressed bytes.
+    if (isGzipped(request, bodyBytes)) {
+      Inflated inflated = inflate(bodyBytes, properties.getMaxBodyBytes());
+      bodyBytes = inflated.bytes();
+      truncated = truncated || inflated.truncated();
+    }
+
     // Redact before hashing/storing so secrets never reach the database and so requests that differ
     // only in a secret value still deduplicate to the same document.
     String queryString = redactQuery(request.getQueryString());
@@ -149,6 +162,44 @@ public class RequestLoggingFilter extends OncePerRequestFilter {
     logged.setDurationMs(durationMs);
     logged.setSeen(Instant.now());
     return logged;
+  }
+
+  private static final int GZIP_MAGIC_1 = 0x1f;
+  private static final int GZIP_MAGIC_2 = 0x8b;
+
+  private static boolean isGzipped(HttpServletRequest request, byte[] body) {
+    String encoding = request.getHeader("Content-Encoding");
+    return encoding != null
+        && encoding.toLowerCase(Locale.ROOT).contains("gzip")
+        && body.length >= 2
+        && (body[0] & 0xff) == GZIP_MAGIC_1
+        && (body[1] & 0xff) == GZIP_MAGIC_2;
+  }
+
+  record Inflated(byte[] bytes, boolean truncated) {}
+
+  /**
+   * Inflates a gzip body to at most {@code maxBytes}. A body that inflates to more than that, or
+   * whose compressed bytes were cut off by the capture cap, is marked truncated and keeps what
+   * could be inflated.
+   */
+  static Inflated inflate(byte[] compressed, int maxBytes) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    byte[] buf = new byte[8192];
+    try (InputStream in = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
+      int n;
+      while ((n = in.read(buf)) > 0) {
+        int room = maxBytes - out.size();
+        if (n > room) {
+          out.write(buf, 0, room);
+          return new Inflated(out.toByteArray(), true);
+        }
+        out.write(buf, 0, n);
+      }
+      return new Inflated(out.toByteArray(), false);
+    } catch (IOException ex) {
+      return new Inflated(out.toByteArray(), true);
+    }
   }
 
   private List<HttpHeader> extractHeaders(HttpServletRequest request) {

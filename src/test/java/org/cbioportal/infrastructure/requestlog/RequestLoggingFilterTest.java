@@ -8,16 +8,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.function.LongSupplier;
+import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -76,6 +81,64 @@ class RequestLoggingFilterTest {
     assertTrue(logged.getDurationMs() >= 0, "durationMs must be non-negative");
     assertFalse(logged.isBodyTruncated());
     assertTrue(logged.getUrl().endsWith("/api/studies/acc_tcga/x?projection=SUMMARY"));
+  }
+
+  private static byte[] gzip(String text) throws IOException {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
+      gz.write(text.getBytes(StandardCharsets.UTF_8));
+    }
+    return out.toByteArray();
+  }
+
+  @Test
+  void storesGzippedBodyInflated() throws Exception {
+    String json = "{\"studyIds\":[\"acc_tcga\"]}";
+    MockHttpServletRequest request = postRequest("");
+    request.addHeader("Content-Encoding", "gzip");
+    request.setContent(gzip(json));
+
+    LoggedRequest logged = runAndCapture(request);
+
+    assertEquals(json, logged.getBody());
+    assertFalse(logged.isBodyTruncated());
+  }
+
+  @Test
+  void gzippedAndPlainBodiesShareAnId() throws Exception {
+    String json = "{\"studyIds\":[\"acc_tcga\"]}";
+    MockHttpServletRequest gzipped = postRequest("");
+    gzipped.addHeader("Content-Encoding", "gzip");
+    gzipped.setContent(gzip(json));
+    filter.doFilter(gzipped, new MockHttpServletResponse(), bodyReadingChain);
+    filter.doFilter(postRequest(json), new MockHttpServletResponse(), bodyReadingChain);
+
+    ArgumentCaptor<LoggedRequest> captor = ArgumentCaptor.forClass(LoggedRequest.class);
+    verify(service, times(2)).save(captor.capture());
+    assertEquals(captor.getAllValues().get(0).getId(), captor.getAllValues().get(1).getId());
+  }
+
+  @Test
+  void bodyThatIsNotGzipDespiteTheHeaderIsStoredAsIs() throws Exception {
+    MockHttpServletRequest request = postRequest("{\"a\":1}");
+    request.addHeader("Content-Encoding", "gzip");
+
+    assertEquals("{\"a\":1}", runAndCapture(request).getBody());
+  }
+
+  @Test
+  void inflateMarksBodiesBeyondTheCapTruncated() throws Exception {
+    RequestLoggingFilter.Inflated inflated =
+        RequestLoggingFilter.inflate(gzip("x".repeat(100)), 10);
+    assertEquals("x".repeat(10), new String(inflated.bytes(), StandardCharsets.UTF_8));
+    assertTrue(inflated.truncated());
+  }
+
+  @Test
+  void inflateMarksCutOffCompressedBodiesTruncated() throws Exception {
+    byte[] whole = gzip("{\"studyIds\":[\"acc_tcga\",\"brca_tcga\"]}");
+    byte[] cut = Arrays.copyOf(whole, whole.length - 12);
+    assertTrue(RequestLoggingFilter.inflate(cut, 1000).truncated());
   }
 
   @Test
